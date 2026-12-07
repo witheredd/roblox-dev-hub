@@ -1,14 +1,19 @@
 // Roblox Dev Intelligence Hub — data collector.
 // Runs on GitHub Actions. No packages needed (Node 20+).
 //
-//   node collector/collect.mjs            -> Roblox snapshot (hourly)
-//   node collector/collect.mjs --backfill -> also pull 30-day history from CCUCheck (daily)
+//   node collector/collect.mjs            -> hourly: players now for every tracked game
+//   node collector/collect.mjs --backfill -> daily: also discover more games, pull 30-day history, AI research
 //
-// Writes:
-//   data/latest.json  games now: [universeId, placeId, name, playing, up, down, genre, visits, favorites, created, flags, developer]
-//   data/hourly.json  { placeId: [[unixHour, players], ...] }  last 14 days, our own snapshots
-//   data/daily.json   { placeId: { "YYYY-MM-DD": avgPlayers } } up to 365 days (own snapshots + CCUCheck backfill)
-//   data/risers.json  CCUCheck weekly risers
+// Where games come from:
+//   1. Roblox's own charts (every list on the Charts page)
+//   2. CCUCheck's top 1,000 plus its per-category lists (daily, saved in data/discover.json)
+//   3. watchlist.json (next to README) — your own list of Roblox game links or place ids, always tracked
+//
+// Writes (all in data/):
+//   latest.json  games now: [universeId, placeId, name, playing, up, down, genre, visits, favorites, created, flags, developer, icon, thumb, mechanics]
+//   today.json   running average for today, turned into a daily value at midnight UTC
+//   daily.json   { placeId: { "YYYY-MM-DD": avgPlayers } } up to 365 days (own readings + CCUCheck backfill)
+//   discover.json, universes.json, risers.json, ai.json
 //
 // Never invents data: a day with no reading stays missing.
 
@@ -16,8 +21,8 @@ import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 
 const DATA = new URL("../data/", import.meta.url);
-const MAX_GAMES = 400;
-const KEEP_HOURLY_DAYS = 14;
+const MAX_GAMES = 3000;     // biggest games kept each hour (watchlist games are always kept)
+const MIN_PLAYERS = 20;     // smaller than this is dropped (unless on the watchlist)
 const KEEP_DAILY_DAYS = 365;
 const UA = "RobloxDevIntelHub/1.0 (github actions collector)";
 const CCU_KEY = process.env.CCUCHECK_KEY || "";
@@ -59,11 +64,11 @@ async function save(name, obj) {
 /* ---------- 1. Roblox: which games, and how many are playing now ---------- */
 const FLAG = { "Top Trending": "T", "Up-and-Coming": "U", "Top Playing Now": "P", "Top Earning": "E", "Top Rated": "R" };
 
-async function robloxSnapshot() {
+async function chartGames() {
   const sid = randomUUID();
   const games = new Map();
   let token = "";
-  for (let page = 0; page < 8; page++) {
+  for (let page = 0; page < 10; page++) {
     const url = `https://apis.roblox.com/explore-api/v1/get-sorts?sessionId=${sid}&device=all&country=all` +
       (token ? `&sortsPageToken=${encodeURIComponent(token)}` : "");
     const { json } = await getJSON(url);
@@ -72,7 +77,7 @@ async function robloxSnapshot() {
       for (const g of s.games || []) {
         if (!games.has(g.universeId)) games.set(g.universeId, {
           id: g.universeId, place: g.rootPlaceId, name: g.name, players: g.playerCount || 0,
-          up: g.totalUpVotes || 0, down: g.totalDownVotes || 0, genre: g.genreL1 || "", lists: new Set(),
+          up: g.totalUpVotes, down: g.totalDownVotes, genre: g.genreL1 || "", lists: new Set(),
         });
         games.get(g.universeId).lists.add(s.sortDisplayName || "");
       }
@@ -82,14 +87,45 @@ async function robloxSnapshot() {
     await sleep(500);
   }
   log(`Roblox charts: ${games.size} games`);
+  return games;
+}
 
-  let keep = [...games.values()].filter((g) => g.players >= 300 ||
-    [...g.lists].some((l) => /Trending|Up-and-Coming/.test(l)));
-  keep.sort((a, b) => b.players - a.players);
-  keep = keep.slice(0, MAX_GAMES);
+// place id -> universe id (Roblox's details endpoints need universe ids). Cached in data/universes.json.
+async function toUniverses(placeIds, cache) {
+  const missing = placeIds.filter((p) => !cache[p]).slice(0, 800);
+  let n = 0;
+  for (let i = 0; i < missing.length; i += 4) {
+    await Promise.all(missing.slice(i, i + 4).map(async (p) => {
+      const { json } = await getJSON(`https://apis.roblox.com/universes/v1/places/${p}/universe`);
+      if (json?.universeId) { cache[p] = json.universeId; n++; }
+    }));
+    await sleep(250);
+  }
+  if (missing.length) log(`Looked up ${n} of ${missing.length} new games' universe ids`);
+}
 
-  for (let i = 0; i < keep.length; i += 50) {
-    const ids = keep.slice(i, i + 50).map((g) => g.id).join(",");
+function parseWatch(list) {
+  return (Array.isArray(list) ? list : []).map((x) => String(x).match(/(\d{5,})/)?.[1]).filter(Boolean);
+}
+
+async function robloxSnapshot(discover, watch, univ) {
+  const games = await chartGames();
+  const byPlace = new Map([...games.values()].map((g) => [String(g.place), g]));
+  const extra = [...new Set([...watch, ...Object.keys(discover)])].filter((p) => !byPlace.has(p)); // watchlist first
+  await toUniverses(extra, univ);
+  for (const p of extra) {
+    const u = univ[p];
+    if (!u || games.has(u)) continue;
+    const d = discover[p] || {};
+    const g = { id: u, place: Number(p), name: d.name || "", players: d.players || 0, genre: d.cat || "", lists: new Set() };
+    games.set(u, g); byPlace.set(p, g);
+  }
+  const watchSet = new Set(watch);
+  let pool = [...games.values()];
+
+  // details (players now, visits, favorites, dates, creator, description) for everything in the pool
+  for (let i = 0; i < pool.length; i += 50) {
+    const ids = pool.slice(i, i + 50).map((g) => g.id).join(",");
     const { json } = await getJSON(`https://games.roblox.com/v1/games?universeIds=${ids}`);
     for (const x of json?.data || []) {
       const g = games.get(x.id);
@@ -97,25 +133,40 @@ async function robloxSnapshot() {
       Object.assign(g, {
         visits: x.visits ?? null, fav: x.favoritedCount ?? null, created: (x.created || "").slice(0, 10),
         dev: x.creator?.name || "", players: x.playing ?? g.players, name: x.name || g.name,
+        genre: g.genre || x.genre_l1 || (x.genre && x.genre !== "All" ? x.genre : "") || "Other",
         desc: (x.description || "").replace(/\s+/g, " ").slice(0, 600),
       });
     }
-    await sleep(400);
+    await sleep(300);
+  }
+  let keep = pool.filter((g) => g.visits != null && (watchSet.has(String(g.place)) || g.players >= MIN_PLAYERS ||
+    [...g.lists].some((l) => /Trending|Up-and-Coming/.test(l))));
+  keep.sort((a, b) => b.players - a.players);
+  keep = [...keep.slice(0, MAX_GAMES), ...keep.slice(MAX_GAMES).filter((g) => watchSet.has(String(g.place)))];
+  keep.forEach((g) => { if (watchSet.has(String(g.place))) g.watch = true; });
+
+  // votes for games that didn't come from the charts
+  const noVotes = keep.filter((g) => g.up == null);
+  for (let i = 0; i < noVotes.length; i += 50) {
+    const ids = noVotes.slice(i, i + 50).map((g) => g.id).join(",");
+    const { json } = await getJSON(`https://games.roblox.com/v1/games/votes?universeIds=${ids}`);
+    for (const x of json?.data || []) { const g = games.get(x.id); if (g) { g.up = x.upVotes || 0; g.down = x.downVotes || 0; } }
+    await sleep(300);
   }
   // pictures: square icon + 16:9 thumbnail (Roblox CDN links)
-  const ok = keep.filter((g) => g.visits != null);
-  for (let i = 0; i < ok.length; i += 100) {
-    const ids = ok.slice(i, i + 100).map((g) => g.id).join(",");
+  for (let i = 0; i < keep.length; i += 100) {
+    const ids = keep.slice(i, i + 100).map((g) => g.id).join(",");
     const ic = await getJSON(`https://thumbnails.roblox.com/v1/games/icons?universeIds=${ids}&returnPolicy=PlaceHolder&size=150x150&format=Webp&isCircular=false`);
     for (const x of ic.json?.data || []) { const g = games.get(x.targetId); if (g && x.state === "Completed") g.ico = x.imageUrl; }
     const th = await getJSON(`https://thumbnails.roblox.com/v1/games/multiget/thumbnails?universeIds=${ids}&countPerUniverse=1&defaults=true&size=768x432&format=Webp&isCircular=false`);
     for (const x of th.json?.data || []) { const g = games.get(x.universeId); const t = (x.thumbnails || [])[0]; if (g && t && t.state === "Completed") g.img = t.imageUrl; }
-    await sleep(400);
+    await sleep(300);
   }
-  DESC = new Map(ok.map((g) => [String(g.place), { name: g.name, genre: g.genre, desc: g.desc || "" }]));
-  return keep.filter((g) => g.visits != null).map((g) => [
-    g.id, g.place, g.name, g.players, g.up, g.down, g.genre, g.visits, g.fav, g.created,
-    [...g.lists].map((l) => FLAG[l] || "").join("").replace(/(.)(?=.*\1)/g, ""), g.dev, g.ico || "", g.img || "", mechanicsOf(g),
+  DESC = new Map(keep.map((g) => [String(g.place), { name: g.name, genre: g.genre, desc: g.desc || "" }]));
+  log(`Tracking ${keep.length} games (${extra.length} came from CCUCheck lists or your watchlist)`);
+  return keep.map((g) => [
+    g.id, g.place, g.name, g.players, g.up || 0, g.down || 0, g.genre, g.visits, g.fav, g.created,
+    ([...g.lists].map((l) => FLAG[l] || "").join("") + (g.watch ? "W" : "")).replace(/(.)(?=.*\1)/g, ""), g.dev, g.ico || "", g.img || "", mechanicsOf(g),
   ]);
 }
 
@@ -161,7 +212,7 @@ async function ccuCompare(placeIds) {
   const queue = [];
   for (let i = 0; i < placeIds.length; i += 8) queue.push(placeIds.slice(i, i + 8));
   let calls = 0;
-  const budget = CCU_KEY ? 400 : 40;
+  const budget = CCU_KEY ? 300 : 40;
   while (queue.length && calls < budget) {
     const ids = queue.shift();
     const { status, json } = await getJSON(`https://ccucheck.com/api/v1/compare?ids=${ids.join(",")}&days=30`, ccuHeaders());
@@ -185,6 +236,32 @@ async function ccuCompare(placeIds) {
 async function ccuRisers() {
   const { json } = await getJSON("https://ccucheck.com/api/v1/rising?period=week&direction=rising&min_players=1000&limit=20", ccuHeaders());
   return (json?.data || []).map((g) => [String(g.place_id), g.name, g.players_now, g.change_percent]);
+}
+
+// More games: CCUCheck's top 1,000 plus the top 300 of each category it uses.
+async function ccuDiscover(discover) {
+  const found = {};
+  const cats = new Set();
+  let calls = 0;
+  const grab = async (tag) => {
+    for (let off = 0; off <= (tag ? 200 : 900); off += 100) {
+      const { status, json } = await getJSON(`https://ccucheck.com/api/v1/top?limit=100&offset=${off}` + (tag ? `&tag=${encodeURIComponent(tag)}` : ""), ccuHeaders());
+      calls++;
+      if (status === 429 || status === 401 || status === 403 || !json?.data) return status;
+      for (const g of json.data) {
+        found[String(g.place_id)] = { name: g.name, players: g.players_now, cat: g.category || "", seen: today() };
+        if (g.category) cats.add(g.category);
+      }
+      await sleep(3200);
+      if (json.data.length < 100) break;
+    }
+  };
+  const st = await grab("");
+  if (st !== 429 && CCU_KEY) for (const c of [...cats].slice(0, 30)) { if ((await grab(c)) === 429) break; }
+  const weekAgo = new Date(Date.now() - 7 * 864e5).toISOString().slice(0, 10);
+  for (const [p, v] of Object.entries(discover)) if (!found[p] && v.seen >= weekAgo) found[p] = v; // keep last week's finds
+  log(`CCUCheck discovery: ${Object.keys(found).length} games across ${cats.size} categories in ${calls} calls`);
+  return found;
 }
 
 /* ---------- 3. AI research with free providers from github.com/mnfst/awesome-free-llm-apis ---------- */
@@ -250,41 +327,26 @@ async function aiResearch(latest) {
 const today = () => new Date().toISOString().slice(0, 10);
 
 async function main() {
-  const latest = await robloxSnapshot();
+  let discover = await load("discover.json", {});
+  const watch = parseWatch(await readFile(new URL("../watchlist.json", import.meta.url), "utf8").then(JSON.parse).catch(() => []));
+  const univ = await load("universes.json", {});
+  if (BACKFILL) discover = await ccuDiscover(discover);
+
+  const latest = await robloxSnapshot(discover, watch, univ);
   if (latest.length < 20) throw new Error(`Only ${latest.length} games came back from Roblox; keeping the old data.`);
-  const now = Math.floor(Date.now() / 3600e3); // unix hour
 
-  const hourly = await load("hourly.json", {});
+  // today's running average -> a daily value once the day is over (needs 6+ readings)
   const daily = await load("daily.json", {});
-  const cutH = now - KEEP_HOURLY_DAYS * 24;
-
-  for (const g of latest) {
-    const p = String(g[1]);
-    const arr = (hourly[p] || []).filter(([h]) => h >= cutH && h !== now);
-    arr.push([now, g[3]]);
-    hourly[p] = arr;
+  let t = await load("today.json", { date: today(), s: {} });
+  if (t.date !== today()) {
+    for (const [p, [sum, n]] of Object.entries(t.s)) if (n >= 6) (daily[p] ||= {})[t.date] = Math.round(sum / n);
+    t = { date: today(), s: {} };
   }
-  for (const p of Object.keys(hourly)) {
-    hourly[p] = hourly[p].filter(([h]) => h >= cutH);
-    if (!hourly[p].length) delete hourly[p];
-  }
-
-  // daily average from our own hourly readings (only complete-ish days: 12+ readings)
-  for (const [p, arr] of Object.entries(hourly)) {
-    const byDay = {};
-    for (const [h, v] of arr) {
-      const d = new Date(h * 3600e3).toISOString().slice(0, 10);
-      (byDay[d] ||= []).push(v);
-    }
-    for (const [d, vals] of Object.entries(byDay)) {
-      if (d === today() || vals.length < 12) continue;
-      (daily[p] ||= {})[d] = Math.round(vals.reduce((a, b) => a + b, 0) / vals.length);
-    }
-  }
+  for (const g of latest) { const p = String(g[1]); const c = t.s[p] || [0, 0]; t.s[p] = [c[0] + g[3], c[1] + 1]; }
 
   let risers = await load("risers.json", { as_of: null, list: [] });
   if (BACKFILL) {
-    // backfill only games missing days in the last 30
+    // history for games missing days in the last 30, biggest first
     const need = latest.map((g) => String(g[1])).filter((p) => Object.keys(daily[p] || {}).length < 28);
     const hist = await ccuCompare(need);
     for (const [p, rows] of Object.entries(hist)) {
@@ -306,9 +368,11 @@ async function main() {
   }
 
   await save("latest.json", { as_of: new Date().toISOString(), games: latest });
-  await save("hourly.json", hourly);
+  await save("today.json", t);
   await save("daily.json", daily);
   await save("risers.json", risers);
+  await save("discover.json", discover);
+  await save("universes.json", univ);
   log(`Saved ${latest.length} games, ${Object.keys(daily).length} with daily history.`);
 }
 
