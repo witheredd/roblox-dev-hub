@@ -30,7 +30,7 @@ const GAMES=window.RAW.map(r=>{const[id,place,name,players,up,down,genre,visits,
  const age=Math.max(0,Math.round((TODAY-new Date(created+'T00:00:00'))/864e5)),trends=[],why=[];
  RULES.forEach(t=>{let m=t.re&&name.match(t.re);if(m){trends.push(t.id);why.push([80,`title contains “${m[0]}”`])}
   else if(t.genre&&[].concat(t.genre).includes(genre)){trends.push(t.id);why.push([60,`Roblox genre is ${genre}`])}});
- const ai=(window.AI||{})[String(place)];if(ai&&Array.isArray(ai.trends))ai.trends.forEach(x=>{if(T(x)&&!trends.includes(x)){trends.push(x);why.push([70,'AI analysis (GitHub Models)'])}});
+ const ai=(window.AI||{})[String(place)];if(ai&&Array.isArray(ai.trends))ai.trends.forEach(x=>{if(T(x)&&!trends.includes(x)){trends.push(x);why.push([70,'AI analysis'])}});
  let h=0;for(const c of name)h=(h*31+c.charCodeAt(0))%360;
  return{id:'g'+id,uid:id,ico,img,ai,place,name,players,up,down,like:up+down?up/(up+down)*100:0,genre,visits,fav,created,age,flags,dev,trends,why,c:[`hsl(${h} 55% 45%)`,`hsl(${(h+40)%360} 55% 24%)`],
   url:'https://www.roblox.com/games/'+place}});
@@ -81,7 +81,7 @@ function tcard(t,i){return`<a class="tc" href="#trend-${t.id}">${i!=null?`<div c
 const NOTE=`<div class="note">Players now: Roblox, ${snapTxt}. 30-day history: ${window.LIVE?'hourly tracker + ':''}${CCU} API (${GAMES.filter(g=>g.hist).length} of ${GAMES.length} games; their free tier hides games found in the last 14 days). Growth = this week's average vs last week's.</div>`;
 
 function aiPanel(g){const a=g.ai,obs=`<div class="obs"><b>Observed facts (Roblox)</b><div class="mute" style="font-size:14px">${esc(g.genre)} · ${fmt(g.players)} playing · ${fmt(g.visits)} visits · ${g.like.toFixed(0)}% likes · released ${g.age} days ago${g.flags.includes('T')?' · on Top Trending':''}${g.flags.includes('U')?' · on Up-and-Coming':''}</div></div>`;
- if(!a)return`<div class="panel sec"><h2>AI research</h2>${obs}<p class="mute" style="font-size:14px">Not analyzed yet. GitHub's free AI models write up about 25 games a day, biggest first, so this one is in the queue.</p></div>`;
+ if(!a)return`<div class="panel sec"><h2>AI research</h2>${obs}<p class="mute" style="font-size:14px">Not analyzed yet. Free AI models write up about 25 games a day, biggest first, so this one is in the queue.</p></div>`;
  const row=(l,v)=>v?`<div style="margin:8px 0"><b>${l}</b><div style="font-size:14px">${esc(v)}</div></div>`:'';
  return`<div class="panel sec"><div class="sh"><h2>AI research</h2><span class="mute" style="font-size:12px">${esc(a.model||'')} · ${esc(a.date||'')}</span></div>${obs}
  <div class="ai"><b>AI interpretation</b> <span class="mute" style="font-size:12px">(written by an AI from the title and description; may be wrong)</span>
