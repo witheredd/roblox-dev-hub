@@ -4,9 +4,14 @@ on:
   schedule:
     - cron: "17 * * * *"   # every hour: Roblox player snapshot
   workflow_dispatch:        # lets you run it by hand from the Actions tab
+  push:                     # code or watchlist changes publish right away
+    branches: [main]
+    paths-ignore: ["data/**", "README.md"]
 
 permissions:
   contents: write
+  pages: write
+  id-token: write
 
 concurrency:
   group: collect
@@ -15,12 +20,22 @@ concurrency:
 jobs:
   collect:
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 55
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 20
+
+      - name: Restore data from the data branch
+        run: |
+          if git ls-remote --exit-code --heads origin data >/dev/null 2>&1; then
+            git fetch --depth 1 origin data
+            git checkout origin/data -- data
+          fi
 
       - name: Collect
         env:
@@ -29,19 +44,27 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: |
-          # once a day (the 04:00 UTC run), and on manual runs, also pull 30-day history from CCUCheck and write AI research
+          # once a day (the 04:00 UTC run), and on manual runs: discover more games, pull history, write AI research
           if [ "$(date -u +%H)" = "04" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             node collector/collect.mjs --backfill
           else
             node collector/collect.mjs
           fi
 
-      - name: Save data
+      - name: Save data to the data branch (replaced each run, so history doesn't pile up)
         run: |
+          rm -rf /tmp/save && mkdir -p /tmp/save && cp -r data /tmp/save/
+          cd /tmp/save
+          git init -q -b data
           git config user.name "data-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add data
-          git diff --cached --quiet && exit 0
-          git commit -m "Data update $(date -u +'%Y-%m-%d %H:%M UTC')"
-          git pull --rebase --autostash
-          git push
+          git commit -qm "Data $(date -u +'%Y-%m-%d %H:%M UTC')"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" data
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: .
+      - id: deploy
+        uses: actions/deploy-pages@v4
