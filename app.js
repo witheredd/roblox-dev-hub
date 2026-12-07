@@ -176,6 +176,7 @@ const genImg=(p,w,h,seed)=>`https://image.pollinations.ai/prompt/${encodeURIComp
 const POLL_GAP=47000;
 const HF_SPACES=[['black-forest-labs/FLUX.1-schnell',{num_inference_steps:4}],['black-forest-labs/FLUX.1-dev',{num_inference_steps:20,guidance_scale:3.5}]];
 let hfDead={},puterReady=null;
+const PUTER_MODELS=[['google/gemini-3.1-flash-lite-image','Gemini (Nano Banana 2 Lite)'],['google/gemini-2.5-flash-image','Gemini (Nano Banana)'],['black-forest-labs/FLUX.1-schnell','FLUX.1 schnell']];
 const r32=v=>Math.max(256,Math.min(1440,Math.round(v/32)*32));
 async function tryPollinations(p,w,h){const last=+(store.get('rd_poll_last',0));if(Date.now()-last<POLL_GAP)return{skip:`Pollinations ready in ${Math.ceil((POLL_GAP-(Date.now()-last))/1000)}s`};
  store.set('rd_poll_last',Date.now());const u=genImg(p,w,h,Math.floor(Math.random()*1e9));
@@ -196,7 +197,7 @@ async function tryHF(p,w,h){
 async function tryPuter(p){if(!store.get('rd_puter_ok',false))return{skip:'Puter not turned on'};
  if(!puterReady)puterReady=new Promise((ok,no)=>{const sc=document.createElement('script');sc.src='https://js.puter.com/v2/';sc.onload=ok;sc.onerror=no;document.head.appendChild(sc)}).catch(()=>null);
  await puterReady;if(!window.puter)return{skip:'Puter did not load'};
- try{const im=await window.puter.ai.txt2img(p,{model:'black-forest-labs/FLUX.1-schnell'});if(im&&im.src)return{url:im.src,by:'Puter · FLUX.1 schnell'}}catch(e){}
+ for(const[m,label]of PUTER_MODELS){try{const im=await window.puter.ai.txt2img(p,{model:m});if(im&&im.src)return{url:im.src,by:'Puter · '+label}}catch(e){}}
  return{skip:'Puter refused or was cancelled'}}
 async function genOne(p,w,h,st){const notes=[];for(const f of[tryPollinations,tryHF,tryPuter]){st.textContent=notes.length?notes.join(' · ')+' → trying next…':'Making image…';const r=await f(p,w,h);if(r.url)return r;notes.push(r.skip)}
  // everything busy: wait for Pollinations' cooldown (at most ~47s) and try it once more
@@ -206,12 +207,12 @@ async function genOne(p,w,h,st){const notes=[];for(const f of[tryPollinations,tr
 let genBusy=false;
 V.studio=()=>{const[n,d,pre,w,h]=GENS[studioTab];const hist=store.get('rd_prompts',[]),made=store.get('rd_made',[]).filter(m=>m.t===studioTab);
  const off=!pre;
- return`<h1>AI asset studio</h1><div class="mute">Create art for your games.</div>${off?`<div class="note">The ${n.toLowerCase()} isn't connected yet. No free service without a key was found for it, so this stays off instead of faking a result.</div>`:`<div class="note">Images come from free AI services, tried in order: Pollinations (no key, one image every 45 seconds), then Hugging Face FLUX (no key, small free GPU time), then Puter (free account) if you turn it on below. When one is busy, the next one is used.</div>`}
+ return`<h1>AI asset studio</h1><div class="mute">Create art for your games.</div>${off?`<div class="note">The ${n.toLowerCase()} isn't connected yet. No free service without a key was found for it, so this stays off instead of faking a result.</div>`:`<div class="note">Images come from free AI services, tried in order: Pollinations (no key, one image every 45 seconds), then Hugging Face FLUX (no key, small free GPU time), then Gemini and FLUX through Puter (free account) if you turn it on below. When one is busy, the next one is used.</div>`}
  <div class="studio"><nav class="panel gen">${Object.entries(GENS).map(([k,v])=>`<a href="#studio-${k}" class="${k===studioTab?'on':''}">${v[0].replace(' generator','')}${v[2]?'':' <span class="mute" style="font-size:11px">(off)</span>'}</a>`).join('')}</nav>
  <div class="panel"><h2>${n}</h2><div class="mute" style="font-size:13px;margin-bottom:10px">${d}${w?` · ${w}×${h}`:''}</div><textarea class="inp" id="prompt" rows="5" placeholder="Describe what you want, e.g. a cartoon museum at night with a sneaky thief holding a golden statue">${esc(store.get('rd_draft',''))}</textarea>
  <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px"><select class="inp" id="gstyle"><option>Cartoon</option><option>Low-poly</option><option>Realistic</option><option>Brainrot / meme</option><option>Minimalist</option></select><select class="inp" id="gcount"><option value="4">4 variations</option><option value="2">2 variations</option><option value="1">1 variation</option></select></div>
  <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap"><button class="btn" id="genBtn" ${off||genBusy?'disabled':''}>${off?'Not connected':genBusy?'Generating…':'Generate'}</button><button class="btn ghost" id="savePrompt">Save prompt</button></div><div class="mute" id="genStatus" style="font-size:13px;margin-top:8px"></div>
- <label style="display:flex;gap:8px;align-items:center;font-size:13px;margin-top:10px"><input type="checkbox" id="puterOk" ${store.get('rd_puter_ok',false)?'checked':''}> Also use Puter as a backup (asks you to sign in to a free Puter account once)</label>
+ <label style="display:flex;gap:8px;align-items:center;font-size:13px;margin-top:10px"><input type="checkbox" id="puterOk" ${store.get('rd_puter_ok',false)?'checked':''}> Also use Gemini (Nano Banana) and FLUX through Puter as a backup (asks you to sign in to a free Puter account once)</label>
  <h3 class="mute" style="font-size:13px;margin:18px 0 6px">Saved prompts</h3>${hist.length?hist.map(p=>`<div class="li" style="font-size:13px">${esc(p)}</div>`).join(''):'<div class="mute" style="font-size:13px">None yet.</div>'}</div>
  <div class="panel"><h2>Preview</h2><div id="genOut" style="display:grid;grid-template-columns:1fr 1fr;gap:8px">${[1,2,3,4].map(i=>`<div class="ph">Variation ${i}<br>appears here</div>`).join('')}</div>
  ${made.length?`<h3 class="mute" style="font-size:13px;margin:18px 0 6px">Recent generations</h3><div style="display:grid;grid-template-columns:repeat(4,1fr);gap:6px">${made.slice(0,12).map(m=>`<a href="${esc(m.u)}" target="_blank" rel="noopener" title="${esc(m.p)}"><img src="${esc(m.u)}" alt="" loading="lazy" style="width:100%;aspect-ratio:1;object-fit:cover;border-radius:6px"></a>`).join('')}</div>`:''}</div></div>`};
