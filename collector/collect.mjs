@@ -154,39 +154,57 @@ async function ccuRisers() {
   return (json?.data || []).map((g) => [String(g.place_id), g.name, g.players_now, g.change_percent]);
 }
 
-/* ---------- 3. AI research with GitHub Models (free, runs on GitHub's servers) ---------- */
+/* ---------- 3. AI research with free providers from github.com/mnfst/awesome-free-llm-apis ---------- */
+// Tried in order. Providers with a key run only if you add that key as a repository secret.
+// The last one (OVHcloud) needs no key at all, so AI research works out of the box.
 let DESC = new Map();
-const AI_MODEL = "openai/gpt-4o-mini";
 const AI_PER_DAY = 25;
 const TREND_IDS = "steal, horror, ragdoll, throw, incr, job, build, fish, pets, anime, cards, brainrot, sport, rp, pvp, party";
+const PROVIDERS = [
+  { name: "Groq", url: "https://api.groq.com/openai/v1/chat/completions", model: "openai/gpt-oss-20b", key: process.env.GROQ_API_KEY, wait: 3000 },
+  { name: "Google Gemini", url: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", model: "gemini-2.5-flash", key: process.env.GEMINI_API_KEY, wait: 5000 },
+  { name: "OpenRouter", url: "https://openrouter.ai/api/v1/chat/completions", model: "google/gemma-4-31b-it:free", key: process.env.OPENROUTER_API_KEY, wait: 4000 },
+  { name: "OVHcloud (no key)", url: "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions", model: "Meta-Llama-3_3-70B-Instruct", key: "", keyless: true, wait: 31000 },
+].filter((p) => p.key || p.keyless);
+
+async function askAI(p, prompt) {
+  const headers = { "Content-Type": "application/json", Accept: "application/json" };
+  if (p.key) headers.Authorization = `Bearer ${p.key}`;
+  const res = await fetch(p.url, { method: "POST", headers, body: JSON.stringify({ model: p.model, temperature: 0.3,
+    messages: [{ role: "system", content: "You analyze Roblox games for developers. Be factual and brief. Never invent numbers. Reply with one JSON object only." }, { role: "user", content: prompt }] }) })
+    .catch((e) => ({ ok: false, status: 0, text: async () => e.message }));
+  if (!res.ok) return { error: `${res.status} ${(await res.text()).slice(0, 100)}` };
+  try {
+    const j = await res.json();
+    const txt = j.choices[0].message.content || "";
+    const m = txt.match(/\{[\s\S]*\}/);
+    return { data: JSON.parse(m ? m[0] : txt) };
+  } catch (e) { return { error: "unreadable reply" }; }
+}
 
 async function aiResearch(latest) {
-  const token = process.env.GITHUB_TOKEN;
   const ai = await load("ai.json", {});
-  if (!token) { log("AI: no GITHUB_TOKEN, skipping"); return ai; }
   const weekAgo = new Date(Date.now() - 7 * 864e5).toISOString().slice(0, 10);
   const todo = latest.map((g) => String(g[1])).filter((p) => !ai[p] || ai[p].date < weekAgo).slice(0, AI_PER_DAY);
-  let done = 0;
+  let done = 0, pi = 0;
   for (const p of todo) {
     const d = DESC.get(p);
     if (!d) continue;
     const prompt = `Roblox game: "${d.name}" (genre: ${d.genre}).\nDescription: ${d.desc || "(none)"}\n\n` +
       `Using only the title and description, return JSON with keys: core_loop, progression, collection, monetization, replayability, presentation (one or two short sentences each; say "Not clear from the description" when unknown), ` +
       `why_popular (array of up to 3 short reasons, framed as possibilities), trends (array of the ids that fit, chosen only from: ${TREND_IDS}).`;
-    const res = await fetch("https://models.github.ai/inference/chat/completions", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({ model: AI_MODEL, temperature: 0.3, response_format: { type: "json_object" },
-        messages: [{ role: "system", content: "You analyze Roblox games for developers. Be factual and brief. Never invent numbers." }, { role: "user", content: prompt }] }),
-    }).catch((e) => ({ ok: false, status: 0, text: async () => e.message }));
-    if (!res.ok) { log(`AI: stopped (${res.status}) ${(await res.text()).slice(0, 120)}`); break; }
-    try {
-      const j = await res.json();
-      const a = JSON.parse(j.choices[0].message.content);
-      ai[p] = { date: new Date().toISOString().slice(0, 10), model: AI_MODEL, ...a };
-      done++;
-    } catch (e) { log("AI: bad reply, skipped " + p); }
-    await sleep(5000); // gentle on the free rate limit
+    let got = null;
+    while (pi < PROVIDERS.length) {
+      const prov = PROVIDERS[pi];
+      const r = await askAI(prov, prompt);
+      await sleep(prov.wait); // stay under each provider's free rate limit
+      if (r.data) { got = { prov, data: r.data }; break; }
+      log(`AI: ${prov.name} failed (${r.error}), trying the next provider`);
+      pi++;
+    }
+    if (!got) { log("AI: no provider left for today"); break; }
+    ai[p] = { date: new Date().toISOString().slice(0, 10), model: `${got.prov.name} · ${got.prov.model}`, ...got.data };
+    done++;
   }
   log(`AI: analyzed ${done} games`);
   return ai;
