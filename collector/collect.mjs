@@ -187,7 +187,9 @@ async function aiResearch(latest) {
   const weekAgo = new Date(Date.now() - 7 * 864e5).toISOString().slice(0, 10);
   const todo = latest.map((g) => String(g[1])).filter((p) => !ai[p] || ai[p].date < weekAgo).slice(0, AI_PER_DAY);
   let done = 0, pi = 0;
+  const aiStart = Date.now();
   for (const p of todo) {
+    if (Date.now() - aiStart > 15 * 60e3) { log("AI: 15-minute budget used, the rest wait for tomorrow"); break; }
     const d = DESC.get(p);
     if (!d) continue;
     const prompt = `Roblox game: "${d.name}" (genre: ${d.genre}).\nDescription: ${d.desc || "(none)"}\n\n` +
@@ -196,7 +198,8 @@ async function aiResearch(latest) {
     let got = null;
     while (pi < PROVIDERS.length) {
       const prov = PROVIDERS[pi];
-      const r = await askAI(prov, prompt);
+      let r = await askAI(prov, prompt);
+      for (let t = 0; t < 2 && r.error && r.error.startsWith("429"); t++) { log(`AI: ${prov.name} busy, waiting a minute`); await sleep(65000); r = await askAI(prov, prompt); }
       await sleep(prov.wait); // stay under each provider's free rate limit
       if (r.data) { got = { prov, data: r.data }; break; }
       log(`AI: ${prov.name} failed (${r.error}), trying the next provider`);
