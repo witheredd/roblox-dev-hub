@@ -97,13 +97,25 @@ async function robloxSnapshot() {
       Object.assign(g, {
         visits: x.visits ?? null, fav: x.favoritedCount ?? null, created: (x.created || "").slice(0, 10),
         dev: x.creator?.name || "", players: x.playing ?? g.players, name: x.name || g.name,
+        desc: (x.description || "").replace(/\s+/g, " ").slice(0, 600),
       });
     }
     await sleep(400);
   }
+  // pictures: square icon + 16:9 thumbnail (Roblox CDN links)
+  const ok = keep.filter((g) => g.visits != null);
+  for (let i = 0; i < ok.length; i += 100) {
+    const ids = ok.slice(i, i + 100).map((g) => g.id).join(",");
+    const ic = await getJSON(`https://thumbnails.roblox.com/v1/games/icons?universeIds=${ids}&returnPolicy=PlaceHolder&size=150x150&format=Webp&isCircular=false`);
+    for (const x of ic.json?.data || []) { const g = games.get(x.targetId); if (g && x.state === "Completed") g.ico = x.imageUrl; }
+    const th = await getJSON(`https://thumbnails.roblox.com/v1/games/multiget/thumbnails?universeIds=${ids}&countPerUniverse=1&defaults=true&size=768x432&format=Webp&isCircular=false`);
+    for (const x of th.json?.data || []) { const g = games.get(x.universeId); const t = (x.thumbnails || [])[0]; if (g && t && t.state === "Completed") g.img = t.imageUrl; }
+    await sleep(400);
+  }
+  DESC = new Map(ok.map((g) => [String(g.place), { name: g.name, genre: g.genre, desc: g.desc || "" }]));
   return keep.filter((g) => g.visits != null).map((g) => [
     g.id, g.place, g.name, g.players, g.up, g.down, g.genre, g.visits, g.fav, g.created,
-    [...g.lists].map((l) => FLAG[l] || "").join("").replace(/(.)(?=.*\1)/g, ""), g.dev,
+    [...g.lists].map((l) => FLAG[l] || "").join("").replace(/(.)(?=.*\1)/g, ""), g.dev, g.ico || "", g.img || "",
   ]);
 }
 
@@ -142,7 +154,45 @@ async function ccuRisers() {
   return (json?.data || []).map((g) => [String(g.place_id), g.name, g.players_now, g.change_percent]);
 }
 
-/* ---------- 3. Merge and save ---------- */
+/* ---------- 3. AI research with GitHub Models (free, runs on GitHub's servers) ---------- */
+let DESC = new Map();
+const AI_MODEL = "openai/gpt-4o-mini";
+const AI_PER_DAY = 25;
+const TREND_IDS = "steal, horror, ragdoll, throw, incr, job, build, fish, pets, anime, cards, brainrot, sport, rp, pvp, party";
+
+async function aiResearch(latest) {
+  const token = process.env.GITHUB_TOKEN;
+  const ai = await load("ai.json", {});
+  if (!token) { log("AI: no GITHUB_TOKEN, skipping"); return ai; }
+  const weekAgo = new Date(Date.now() - 7 * 864e5).toISOString().slice(0, 10);
+  const todo = latest.map((g) => String(g[1])).filter((p) => !ai[p] || ai[p].date < weekAgo).slice(0, AI_PER_DAY);
+  let done = 0;
+  for (const p of todo) {
+    const d = DESC.get(p);
+    if (!d) continue;
+    const prompt = `Roblox game: "${d.name}" (genre: ${d.genre}).\nDescription: ${d.desc || "(none)"}\n\n` +
+      `Using only the title and description, return JSON with keys: core_loop, progression, collection, monetization, replayability, presentation (one or two short sentences each; say "Not clear from the description" when unknown), ` +
+      `why_popular (array of up to 3 short reasons, framed as possibilities), trends (array of the ids that fit, chosen only from: ${TREND_IDS}).`;
+    const res = await fetch("https://models.github.ai/inference/chat/completions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ model: AI_MODEL, temperature: 0.3, response_format: { type: "json_object" },
+        messages: [{ role: "system", content: "You analyze Roblox games for developers. Be factual and brief. Never invent numbers." }, { role: "user", content: prompt }] }),
+    }).catch((e) => ({ ok: false, status: 0, text: async () => e.message }));
+    if (!res.ok) { log(`AI: stopped (${res.status}) ${(await res.text()).slice(0, 120)}`); break; }
+    try {
+      const j = await res.json();
+      const a = JSON.parse(j.choices[0].message.content);
+      ai[p] = { date: new Date().toISOString().slice(0, 10), model: AI_MODEL, ...a };
+      done++;
+    } catch (e) { log("AI: bad reply, skipped " + p); }
+    await sleep(5000); // gentle on the free rate limit
+  }
+  log(`AI: analyzed ${done} games`);
+  return ai;
+}
+
+/* ---------- 4. Merge and save ---------- */
 const today = () => new Date().toISOString().slice(0, 10);
 
 async function main() {
@@ -192,6 +242,7 @@ async function main() {
     }
     const list = await ccuRisers();
     if (list.length) risers = { as_of: new Date().toISOString(), list };
+    await save("ai.json", await aiResearch(latest));
   }
 
   const cutD = new Date(Date.now() - KEEP_DAILY_DAYS * 864e5).toISOString().slice(0, 10);
