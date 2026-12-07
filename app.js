@@ -172,26 +172,56 @@ V.compare=()=>{const a=cmp.map(G).filter(Boolean),C=['#8b7cf6','#5b8def','#3ecf8
 
 const GENS={thumb:['Thumbnail generator','16:9 game thumbnail','Roblox game thumbnail, vibrant, eye-catching, ',1280,720],icon:['Icon generator','Square game icon','Roblox game icon, square, bold centered subject, ',512,512],ui:['UI generator','Shops, inventories, buttons, gamepass icons','game UI asset, clean, flat background, ',1024,1024],texture:['Texture generator','Tileable rock, wood, metal, gold, fabric','seamless tileable texture, top-down, ',1024,1024],sound:['Sound generator','Music, UI sounds, SFX',null],model:['3D model generator','Props, buildings, characters',null]};
 const genImg=(p,w,h,seed)=>`https://image.pollinations.ai/prompt/${encodeURIComponent(p)}?width=${w}&height=${h}&seed=${seed}&model=flux&nologo=true`;
+// Free image sources, tried in order. Each one that is busy or out of free use is skipped.
+const POLL_GAP=47000;
+const HF_SPACES=[['black-forest-labs/FLUX.1-schnell',{num_inference_steps:4}],['black-forest-labs/FLUX.1-dev',{num_inference_steps:20,guidance_scale:3.5}]];
+let hfDead={},puterReady=null;
+const r32=v=>Math.max(256,Math.min(1440,Math.round(v/32)*32));
+async function tryPollinations(p,w,h){const last=+(store.get('rd_poll_last',0));if(Date.now()-last<POLL_GAP)return{skip:`Pollinations ready in ${Math.ceil((POLL_GAP-(Date.now()-last))/1000)}s`};
+ store.set('rd_poll_last',Date.now());const u=genImg(p,w,h,Math.floor(Math.random()*1e9));
+ const r=await fetch(u).catch(()=>null);if(!r||!r.ok||!/^image\//.test(r.headers.get('content-type')||''))return{skip:'Pollinations limit reached'};
+ const b=await r.blob();return{url:URL.createObjectURL(b),keep:u,by:'Pollinations'}}
+async function tryHF(p,w,h){
+ for(const[sp,extra]of HF_SPACES){if(hfDead[sp]>Date.now())continue;
+  try{const host=(await fetch(`https://huggingface.co/api/spaces/${sp}/host`).then(r=>r.json())).host;
+   const info=await fetch(host+'/gradio_api/info').then(r=>r.json());const ep=info.named_endpoints['/infer'];
+   const vals={prompt:p,seed:0,randomize_seed:true,width:r32(w),height:r32(h),...extra};
+   const data=ep.parameters.map(q=>q.parameter_name in vals?vals[q.parameter_name]:q.parameter_default);
+   const j=await fetch(host+'/gradio_api/call/infer',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({data})}).then(r=>r.json());
+   const txt=await fetch(host+'/gradio_api/call/infer/'+j.event_id).then(r=>r.text());
+   const m=txt.match(/event: complete\ndata: (.*)/);if(m){const img=JSON.parse(m[1])[0];if(img&&img.url)return{url:img.url,by:'Hugging Face · '+sp.split('/')[1]}}
+   hfDead[sp]=Date.now()+10*60e3}
+  catch(e){hfDead[sp]=Date.now()+10*60e3}}
+ return{skip:'Hugging Face free GPU time used up'}}
+async function tryPuter(p){if(!store.get('rd_puter_ok',false))return{skip:'Puter not turned on'};
+ if(!puterReady)puterReady=new Promise((ok,no)=>{const sc=document.createElement('script');sc.src='https://js.puter.com/v2/';sc.onload=ok;sc.onerror=no;document.head.appendChild(sc)}).catch(()=>null);
+ await puterReady;if(!window.puter)return{skip:'Puter did not load'};
+ try{const im=await window.puter.ai.txt2img(p,{model:'black-forest-labs/FLUX.1-schnell'});if(im&&im.src)return{url:im.src,by:'Puter · FLUX.1 schnell'}}catch(e){}
+ return{skip:'Puter refused or was cancelled'}}
+async function genOne(p,w,h,st){const notes=[];for(const f of[tryPollinations,tryHF,tryPuter]){st.textContent=notes.length?notes.join(' · ')+' → trying next…':'Making image…';const r=await f(p,w,h);if(r.url)return r;notes.push(r.skip)}
+ // everything busy: wait for Pollinations' cooldown (at most ~47s) and try it once more
+ const left=POLL_GAP-(Date.now()-+(store.get('rd_poll_last',0)));
+ if(left>0&&left<=POLL_GAP){for(let k=Math.ceil(left/1000);k>0;k--){st.textContent=`All free sources busy — Pollinations is ready in ${k}s…`;await new Promise(r=>setTimeout(r,1000))}const r=await tryPollinations(p,w,h);if(r.url)return r;notes.push(r.skip)}
+ return{fail:notes.join(' · ')}}
 let genBusy=false;
 V.studio=()=>{const[n,d,pre,w,h]=GENS[studioTab];const hist=store.get('rd_prompts',[]),made=store.get('rd_made',[]).filter(m=>m.t===studioTab);
  const off=!pre;
- return`<h1>AI asset studio</h1><div class="mute">Create art for your games.</div>${off?`<div class="note">The ${n.toLowerCase()} isn't connected yet. No free service without a key was found for it, so this stays off instead of faking a result.</div>`:`<div class="note">Images come from Pollinations, a free AI service that needs no key. It makes one image about every 15 seconds and may add a small watermark.</div>`}
+ return`<h1>AI asset studio</h1><div class="mute">Create art for your games.</div>${off?`<div class="note">The ${n.toLowerCase()} isn't connected yet. No free service without a key was found for it, so this stays off instead of faking a result.</div>`:`<div class="note">Images come from free AI services, tried in order: Pollinations (no key, one image every 45 seconds), then Hugging Face FLUX (no key, small free GPU time), then Puter (free account) if you turn it on below. When one is busy, the next one is used.</div>`}
  <div class="studio"><nav class="panel gen">${Object.entries(GENS).map(([k,v])=>`<a href="#studio-${k}" class="${k===studioTab?'on':''}">${v[0].replace(' generator','')}${v[2]?'':' <span class="mute" style="font-size:11px">(off)</span>'}</a>`).join('')}</nav>
  <div class="panel"><h2>${n}</h2><div class="mute" style="font-size:13px;margin-bottom:10px">${d}${w?` · ${w}×${h}`:''}</div><textarea class="inp" id="prompt" rows="5" placeholder="Describe what you want, e.g. a cartoon museum at night with a sneaky thief holding a golden statue">${esc(store.get('rd_draft',''))}</textarea>
  <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px"><select class="inp" id="gstyle"><option>Cartoon</option><option>Low-poly</option><option>Realistic</option><option>Brainrot / meme</option><option>Minimalist</option></select><select class="inp" id="gcount"><option value="4">4 variations</option><option value="2">2 variations</option><option value="1">1 variation</option></select></div>
  <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap"><button class="btn" id="genBtn" ${off||genBusy?'disabled':''}>${off?'Not connected':genBusy?'Generating…':'Generate'}</button><button class="btn ghost" id="savePrompt">Save prompt</button></div><div class="mute" id="genStatus" style="font-size:13px;margin-top:8px"></div>
+ <label style="display:flex;gap:8px;align-items:center;font-size:13px;margin-top:10px"><input type="checkbox" id="puterOk" ${store.get('rd_puter_ok',false)?'checked':''}> Also use Puter as a backup (asks you to sign in to a free Puter account once)</label>
  <h3 class="mute" style="font-size:13px;margin:18px 0 6px">Saved prompts</h3>${hist.length?hist.map(p=>`<div class="li" style="font-size:13px">${esc(p)}</div>`).join(''):'<div class="mute" style="font-size:13px">None yet.</div>'}</div>
  <div class="panel"><h2>Preview</h2><div id="genOut" style="display:grid;grid-template-columns:1fr 1fr;gap:8px">${[1,2,3,4].map(i=>`<div class="ph">Variation ${i}<br>appears here</div>`).join('')}</div>
  ${made.length?`<h3 class="mute" style="font-size:13px;margin:18px 0 6px">Recent generations</h3><div style="display:grid;grid-template-columns:repeat(4,1fr);gap:6px">${made.slice(0,12).map(m=>`<a href="${esc(m.u)}" target="_blank" rel="noopener" title="${esc(m.p)}"><img src="${esc(m.u)}" alt="" loading="lazy" style="width:100%;aspect-ratio:1;object-fit:cover;border-radius:6px"></a>`).join('')}</div>`:''}</div></div>`};
 async function runGen(){if(genBusy)return;const[n,d,pre,w,h]=GENS[studioTab];const p=$('#prompt').value.trim();if(!p){$('#genStatus').textContent='Type a description first.';return}
  const full=pre+$('#gstyle').value+' style, '+p,count=+$('#gcount').value,out=$('#genOut'),st=$('#genStatus'),btn=$('#genBtn');genBusy=true;btn.disabled=true;btn.textContent='Generating…';
  out.innerHTML=Array.from({length:count},(_,i)=>`<div class="ph" id="gv${i}">Waiting…</div>`).join('');const tab=studioTab;
- for(let i=0;i<count;i++){if(studioTab!==tab)break;st.textContent=`Making image ${i+1} of ${count}…`;const u=genImg(full,w,h,Math.floor(Math.random()*1e9));
-  const ok=await new Promise(r=>{const im=new Image();im.onload=()=>r(im);im.onerror=()=>r(null);im.src=u;setTimeout(()=>r(null),90000)});
-  const box=document.getElementById('gv'+i);if(!box)break;
-  if(ok){box.outerHTML=`<div><img src="${esc(u)}" alt="" style="width:100%;border-radius:8px;display:block"><div style="display:flex;gap:6px;margin-top:6px"><button class="btn ghost sm" data-dl="${esc(u)}">Download</button><a class="btn ghost sm" href="${esc(u)}" target="_blank" rel="noopener">Full size</a></div></div>`;const m=store.get('rd_made',[]);m.unshift({t:tab,u,p});store.set('rd_made',m.slice(0,40))}
-  else box.textContent='This one failed. The free service may be busy.';
-  if(i<count-1){for(let k=15;k>0;k--){if(studioTab!==tab)break;st.textContent=`Next image in ${k}s (free tier allows one every 15 seconds)…`;await new Promise(r=>setTimeout(r,1000))}}}
+ for(let i=0;i<count;i++){if(studioTab!==tab)break;const box0=document.getElementById('gv'+i);if(box0)box0.textContent='Working on it…';
+  const r=await genOne(full,w,h,st);const box=document.getElementById('gv'+i);if(!box)break;
+  if(r.url){box.outerHTML=`<div><img src="${esc(r.url)}" alt="" style="width:100%;border-radius:8px;display:block"><div class="mute" style="font-size:11px;margin-top:4px">${esc(r.by)}</div><div style="display:flex;gap:6px;margin-top:4px"><button class="btn ghost sm" data-dl="${esc(r.url)}">Download</button><a class="btn ghost sm" href="${esc(r.url)}" target="_blank" rel="noopener">Full size</a></div></div>`;if(r.keep){const m=store.get('rd_made',[]);m.unshift({t:tab,u:r.keep,p});store.set('rd_made',m.slice(0,40))}}
+  else box.innerHTML=`<div style="font-size:12px">Every free source is busy right now.<br><span class="mute">${esc(r.fail)}</span></div>`}
  genBusy=false;const b=$('#genBtn');if(b){b.disabled=false;b.textContent='Generate'}const s2=$('#genStatus');if(s2)s2.textContent='Done. Images are made by AI; check them before using in your game.'}
 async function dl(u){try{const r=await fetch(u);const b=await r.blob();const a=document.createElement('a');a.href=URL.createObjectURL(b);a.download='roblox-asset-'+Date.now()+'.jpg';document.body.appendChild(a);a.click();a.remove()}catch(e){open(u,'_blank')}}
 
@@ -234,6 +264,7 @@ document.addEventListener('change',e=>{const t=e.target,d=t.dataset;
  if(d.fg){exS.genres=t.checked?[...exS.genres,d.fg]:exS.genres.filter(x=>x!==d.fg)}else if(d.ft){exS.trends=t.checked?[...exS.trends,d.ft]:exS.trends.filter(x=>x!==d.ft)}
  else if(t.id==='exmin')exS.min=+t.value;else if(t.id==='exage')exS.age=t.value;else if(t.id==='exsort')exS.sort=t.value;
  else if(t.id==='cmpAdd'&&t.value){cmp=[...cmp,t.value].slice(-5);store.set('rd_cmp2',cmp)}
+ else if(t.id==='puterOk'){store.set('rd_puter_ok',t.checked);return}
  else if(t.id==='recent'&&t.value){location.hash='game-'+t.value;return}else return;exShow=60;store.set('rd_ex2',exS);rerender()});
 let qt;document.addEventListener('input',e=>{if(e.target.id==='exq'){clearTimeout(qt);qt=setTimeout(()=>{exS.q=e.target.value;store.set('rd_ex2',exS);rerender();const i=$('#exq');i.focus();i.setSelectionRange(i.value.length,i.value.length)},250)}else if(e.target.id==='prompt')store.set('rd_draft',e.target.value)});
 
