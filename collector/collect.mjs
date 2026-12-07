@@ -115,9 +115,42 @@ async function robloxSnapshot() {
   DESC = new Map(ok.map((g) => [String(g.place), { name: g.name, genre: g.genre, desc: g.desc || "" }]));
   return keep.filter((g) => g.visits != null).map((g) => [
     g.id, g.place, g.name, g.players, g.up, g.down, g.genre, g.visits, g.fav, g.created,
-    [...g.lists].map((l) => FLAG[l] || "").join("").replace(/(.)(?=.*\1)/g, ""), g.dev, g.ico || "", g.img || "",
+    [...g.lists].map((l) => FLAG[l] || "").join("").replace(/(.)(?=.*\1)/g, ""), g.dev, g.ico || "", g.img || "", mechanicsOf(g),
   ]);
 }
+
+/* ---------- 1b. Mechanics, read from each game's title + description ---------- */
+const MECH_RULES = [
+  ["rebirth", /rebirth|prestige|ascen(d|sion)/],
+  ["hatch", /hatch|\beggs?\b|\bpets?\b/],
+  ["steal", /steal|\brob\b|snipe|heist/],
+  ["trade", /\btrad(e|es|ing)\b/],
+  ["tycoon", /tycoon|dropper|conveyor/],
+  ["obby", /\bobby\b|parkour|checkpoint/],
+  ["rng", /\brng\b|\broll(s|ing)? for\b|\bauras?\b|\bluck(y)?\b/],
+  ["fish", /fis(c)?h|\brods?\b|\breel\b/],
+  ["dig", /\bdig|\bmin(e|es|ing)\b|drill|excavat/],
+  ["survive", /surviv|\bwaves?\b|\bnights?\b/],
+  ["build", /\bbuild|\bplots?\b|decorat/],
+  ["ragdoll", /ragdoll|physics|\bcrash|fling/],
+  ["throw", /\bthrow|\blaunch|\bkick/],
+  ["upgrade", /upgrade/],
+  ["collect", /collect/],
+  ["pvp", /\bpvp\b|duel|\bfight|battle|shoot|\bguns?\b|sword/],
+  ["coop", /friends|co-?op|team up|squad/],
+  ["rp", /roleplay|\brp\b/],
+  ["vehicle", /\bcars?\b|\bdriv(e|ing)\b|vehicle|\bbikes?\b|\bplanes?\b|\bboats?\b/],
+  ["horror", /horror|monster|scary|jumpscare/],
+  ["cards", /\bcards?\b|\bpacks?\b/],
+  ["quests", /quest|mission/],
+  ["craft", /\bcraft|\bmerge|\bfuse|\bforg(e|ing)\b/],
+  ["idle", /\bafk\b|\bidle\b|offline (earn|cash|income)/],
+  ["codes", /\bcodes?\b/],
+];
+const mechanicsOf = (g) => {
+  const t = `${g.name} ${g.desc || ""}`.toLowerCase();
+  return MECH_RULES.filter(([, re]) => re.test(t)).map(([id]) => id).join("|");
+};
 
 /* ---------- 2. CCUCheck: 30-day daily history + weekly risers ---------- */
 const ccuHeaders = () => (CCU_KEY ? { Authorization: `Bearer ${CCU_KEY}` } : {});
